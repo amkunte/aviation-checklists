@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import re
 import sys
 from typing import Any
 
@@ -86,13 +87,26 @@ def _unknown_keys(obj: dict[str, Any], allowed: frozenset[str]) -> list[str]:
     return sorted(set(obj.keys()) - allowed)
 
 
-def _has_title(items: list[dict[str, Any]], needle: str) -> bool:
+def _items_after_title(
+    items: list[dict[str, Any]], needle: str
+) -> list[dict[str, Any]] | None:
     needle_low = needle.lower()
-    return any(
-        it.get("type") == "ITEM_TITLE"
-        and needle_low in str(it.get("prompt", "")).lower()
-        for it in items
-    )
+    for idx, it in enumerate(items):
+        if (
+            it.get("type") == "ITEM_TITLE"
+            and needle_low in str(it.get("prompt", "")).lower()
+        ):
+            return items[idx + 1 :]
+    return None
+
+
+def _matches_expectation_token(exp_val: str, needle: str) -> bool:
+    exp_low = exp_val.lower()
+    match = re.search(rf"\b{re.escape(needle.lower())}\b", exp_low)
+    if not match:
+        return False
+    prefix = exp_low[: match.start()]
+    return re.search(r"\b(?:not|no|never)\s+$", prefix) is None
 
 
 def _has_check_item(
@@ -101,20 +115,20 @@ def _has_check_item(
     expectation_needle: str | None = None,
     *,
     exact_prompt: bool = False,
+    allowed_types: frozenset[str] = CHECK_ITEM_TYPES,
 ) -> bool:
     p_low = prompt_needle.lower()
-    e_low = expectation_needle.lower() if expectation_needle is not None else None
     for it in items:
-        if it.get("type") not in CHECK_ITEM_TYPES:
+        if it.get("type") not in allowed_types:
             continue
         prompt_val = str(it.get("prompt", "")).strip().lower()
         matched_prompt = (prompt_val == p_low) if exact_prompt else (p_low in prompt_val)
         if not matched_prompt:
             continue
-        if e_low is None:
+        if expectation_needle is None:
             return True
-        exp_val = str(it.get("expectation", "")).strip().lower()
-        if e_low in exp_val:
+        exp_val = str(it.get("expectation", "")).strip()
+        if _matches_expectation_token(exp_val, expectation_needle):
             return True
     return False
 
@@ -150,21 +164,34 @@ def _validate_house_style(rel: str, data: dict[str, Any]) -> list[str]:
             continue
         for cl in group.get("checklists", []):
             if isinstance(cl, dict) and isinstance(cl.get("title"), str):
+                title = cl["title"]
+                if title in checklists_by_title:
+                    errors.append(
+                        f"{rel}: duplicate checklist title {title!r} across checklist file"
+                    )
                 items = cl.get("items")
                 if isinstance(items, list):
                     valid_items = [it for it in items if isinstance(it, dict)]
-                    checklists_by_title[cl["title"]] = valid_items
+                    if title not in checklists_by_title:
+                        checklists_by_title[title] = valid_items
                     for i_idx, it in enumerate(valid_items):
                         if it.get("type") == "ITEM_CHALLENGE_RESPONSE" and not _is_nonempty_str(
                             it.get("expectation")
                         ):
                             errors.append(
-                                f"{rel}: '{cl['title']}'.items[{i_idx}] "
+                                f"{rel}: '{title}'.items[{i_idx}] "
                                 f"('{it.get('prompt')}'): ITEM_CHALLENGE_RESPONSE requires a "
                                 "non-empty 'expectation' in house style (use ITEM_CHALLENGE or ITEM_PLAINTEXT otherwise)"
                             )
 
     # 1. Before Starting ("Before Starting Engine" or "Before Starting")
+    if (
+        "Before Starting Engine" in checklists_by_title
+        and "Before Starting" in checklists_by_title
+    ):
+        errors.append(
+            f"{rel}: duplicate Before Starting checklists ('Before Starting Engine' and 'Before Starting' both present)"
+        )
     bs_items = checklists_by_title.get("Before Starting Engine")
     if bs_items is None:
         bs_items = checklists_by_title.get("Before Starting")
@@ -177,29 +204,28 @@ def _validate_house_style(rel: str, data: dict[str, Any]) -> list[str]:
             errors.append(
                 f"{rel}: Before Starting missing 'Preflight Inspection: COMPLETE' check item"
             )
-        if not _has_check_item(bs_items, "Passenger Briefing"):
+        if not _has_check_item(bs_items, "Passenger Briefing", "COMPLETE"):
             errors.append(
-                f"{rel}: Before Starting missing 'Passenger Briefing' check item"
+                f"{rel}: Before Starting missing 'Passenger Briefing: COMPLETE' check item"
             )
-        if not _has_title(bs_items, "Foreflight & Recorders"):
+        ff_items = _items_after_title(bs_items, "Foreflight & Recorders")
+        if ff_items is None:
             errors.append(
-                f"{rel}: Before Starting missing 'ForeFlight & Recorders' section title"
+                f"{rel}: Before Starting missing 'Foreflight & Recorders' section title"
             )
-        for req_prompt in (
-            "Sentry",
-            "Foreflight Devices",
-            "Foreflight Track Recording",
-            "Audio Recorder",
-            "GoPro",
-        ):
-            if not _has_check_item(bs_items, req_prompt):
-                errors.append(
-                    f"{rel}: Before Starting missing '{req_prompt}' check item"
-                )
-        if not _has_check_item(bs_items, "Audio Recorder", "ON"):
-            errors.append(
-                f"{rel}: Before Starting 'Audio Recorder' must be set to 'ON'"
+        else:
+            expected_recorders = (
+                ("Sentry", "CHECK"),
+                ("Foreflight Devices", "CONNECTED"),
+                ("Foreflight Track Recording", "ON"),
+                ("Audio Recorder", "ON"),
+                ("GoPro Recorder", "MOUNTED"),
             )
+            for req_prompt, req_exp in expected_recorders:
+                if not _has_check_item(ff_items, req_prompt, req_exp):
+                    errors.append(
+                        f"{rel}: Before Starting Foreflight & Recorders missing '{req_prompt}: {req_exp}' check item"
+                    )
 
     # 2. Before Taxi
     bt_items = checklists_by_title.get("Before Taxi")
@@ -214,45 +240,60 @@ def _validate_house_style(rel: str, data: dict[str, Any]) -> list[str]:
         errors.append(f"{rel}: missing 'Before Takeoff' checklist")
     else:
         combined_to = list(bto_items) + checklists_by_title.get("Clear for Takeoff", [])
-        for req_prompt in ("Sentry", "Navigation", "Frequencies"):
-            if not _has_check_item(combined_to, req_prompt):
+        if not _has_check_item(combined_to, "Sentry", "TRAFFIC"):
+            errors.append(
+                f"{rel}: Before Takeoff missing 'Sentry: CONFIRM TRAFFIC' check item"
+            )
+        for req_prompt in ("Navigation", "Frequencies"):
+            if not _has_check_item(combined_to, req_prompt, "SET"):
                 errors.append(
-                    f"{rel}: Before Takeoff missing '{req_prompt}' check item"
+                    f"{rel}: Before Takeoff missing '{req_prompt}: SET' check item"
                 )
         if not _has_check_item(combined_to, "Tower", "CONTACT"):
             errors.append(
                 f"{rel}: Before Takeoff missing 'Tower: CONTACT' check item"
             )
-        gopro_on_before_start = bs_items is not None and _has_check_item(
-            bs_items, "GoPro", "ON"
+        has_useful_speeds = any(
+            it.get("type") in {"ITEM_TITLE", "ITEM_PLAINTEXT"}
+            and "useful speeds to remember" in str(it.get("prompt", "")).lower()
+            for it in bto_items
         )
-        if not gopro_on_before_start and not _has_check_item(
-            combined_to, "GoPro Recording", "ON"
-        ):
+        if not has_useful_speeds:
+            errors.append(
+                f"{rel}: Before Takeoff missing 'USEFUL SPEEDS TO REMEMBER' block"
+            )
+        if not _has_check_item(combined_to, "GoPro Recording", "ON"):
             errors.append(
                 f"{rel}: missing 'GoPro Recording: ON' check item in Before Takeoff / Clear for Takeoff"
             )
 
-    # 4. Before Landing (GUMPS as check items, never plain text)
+    # 4. Before Landing (GUMPS as ITEM_CHALLENGE_RESPONSE items after GUMPS title)
     bl_items = checklists_by_title.get("Before Landing")
     if bl_items is None:
         errors.append(f"{rel}: missing 'Before Landing' checklist")
     else:
-        if not _has_title(bl_items, "GUMPS"):
+        gumps_items = _items_after_title(bl_items, "GUMPS")
+        if gumps_items is None:
             errors.append(
                 f"{rel}: Before Landing missing 'GUMPS CHECK' section title"
             )
-        for gumps_item in (
-            "Gas",
-            "Undercarriage",
-            "Mixture",
-            "Propeller",
-            "Seat Belts",
-        ):
-            if not _has_check_item(bl_items, gumps_item, exact_prompt=True):
-                errors.append(
-                    f"{rel}: Before Landing GUMPS item '{gumps_item}' must be a check item (not plain text)"
-                )
+        else:
+            for gumps_item in (
+                "Gas",
+                "Undercarriage",
+                "Mixture",
+                "Propeller",
+                "Seat Belts",
+            ):
+                if not _has_check_item(
+                    gumps_items,
+                    gumps_item,
+                    exact_prompt=True,
+                    allowed_types=frozenset({"ITEM_CHALLENGE_RESPONSE"}),
+                ):
+                    errors.append(
+                        f"{rel}: Before Landing GUMPS item '{gumps_item}' must be an ITEM_CHALLENGE_RESPONSE check item after 'GUMPS CHECK'"
+                    )
 
     # 5. After Landing (Recorders OFF)
     al_items = checklists_by_title.get("After Landing")
@@ -268,28 +309,34 @@ def _validate_house_style(rel: str, data: dict[str, Any]) -> list[str]:
                 f"{rel}: After Landing missing 'Audio Recorder: OFF' check item"
             )
 
-    # 6. Securing (PERSONAL ITEMS block)
+    # 6. Securing (Flight Plan CLOSE + PERSONAL ITEMS block)
     sec_items = checklists_by_title.get("Securing")
     if sec_items is None:
         errors.append(f"{rel}: missing 'Securing' checklist")
     else:
-        if not _has_title(sec_items, "PERSONAL ITEMS"):
+        if not _has_check_item(sec_items, "Flight Plan", "CLOSE"):
+            errors.append(
+                f"{rel}: Securing missing 'Flight Plan: CLOSE' check item"
+            )
+        personal_items = _items_after_title(sec_items, "PERSONAL ITEMS")
+        if personal_items is None:
             errors.append(
                 f"{rel}: Securing missing 'PERSONAL ITEMS' section title"
             )
-        for personal_item in (
-            "GoPro",
-            "Audio Recorder",
-            "SENTRY",
-            "iPad",
-            "Headset",
-            "Kneepad",
-            "Foggles",
-        ):
-            if not _has_check_item(sec_items, personal_item, "REMOVE"):
-                errors.append(
-                    f"{rel}: Securing PERSONAL ITEMS missing '{personal_item}: REMOVE' check item"
-                )
+        else:
+            for personal_item in (
+                "GoPro",
+                "Audio Recorder",
+                "SENTRY",
+                "iPad",
+                "Headset",
+                "Kneepad",
+                "Foggles",
+            ):
+                if not _has_check_item(personal_items, personal_item, "REMOVE"):
+                    errors.append(
+                        f"{rel}: Securing PERSONAL ITEMS missing '{personal_item}: REMOVE' check item"
+                    )
 
     return errors
 
@@ -478,6 +525,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     root: Path = args.checklists_root.resolve()
+    stray_errors: list[str] = []
     if args.paths:
         targets = [Path(p).resolve() for p in args.paths]
         explicit = True
@@ -485,6 +533,16 @@ def main(argv: list[str] | None = None) -> int:
         if not root.is_dir():
             print(f"ERROR: checklists directory not found: {root}", file=sys.stderr)
             return 1
+        for candidate in sorted(root.rglob("*")):
+            if (
+                candidate.is_file()
+                and candidate.name != ".DS_Store"
+                and candidate.suffix != ".json"
+            ):
+                rel_stray = candidate.relative_to(root).as_posix()
+                stray_errors.append(
+                    f"{rel_stray}: unexpected non-JSON file under checklists/ (commit JSON only)"
+                )
         targets = sorted(root.rglob("*.json"))
         explicit = False
 
@@ -492,7 +550,7 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: no checklist JSON files found to validate.", file=sys.stderr)
         return 1
 
-    all_errors: list[str] = []
+    all_errors: list[str] = list(stray_errors)
     house_checked = 0
     schema_only = 0
 

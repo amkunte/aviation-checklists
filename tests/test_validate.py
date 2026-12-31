@@ -249,6 +249,184 @@ class ValidateChecklistTests(unittest.TestCase):
                 )
             )
 
+    def test_rejects_negated_or_substring_expectations_and_gopro_bypass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Substring "ON" in "NONE" on Audio Recorder must fail
+            d1 = _load_n5525v()
+            bs1 = next(
+                c
+                for c in d1["groups"][0]["checklists"]
+                if c["title"] == "Before Starting Engine"
+            )
+            for it in bs1["items"]:
+                if it.get("prompt") == "Audio Recorder":
+                    it["expectation"] = "NONE"
+            p1 = _write_temp_checklist(root, "Piper/Archer-II/SubOn.json", d1)
+            self.assertTrue(
+                any(
+                    "audio recorder" in e.lower()
+                    for e in validate_checklist(p1, root, check_house_style=True)
+                )
+            )
+
+            # "Mounted on dash" in Before Starting must NOT bypass GoPro Recording: ON before takeoff
+            d2 = _load_n5525v()
+            bs2 = next(
+                c
+                for c in d2["groups"][0]["checklists"]
+                if c["title"] == "Before Starting Engine"
+            )
+            for it in bs2["items"]:
+                if it.get("prompt") == "GoPro Recorder":
+                    it["expectation"] = "Mounted on dash"
+            cft2 = next(
+                c
+                for c in d2["groups"][0]["checklists"]
+                if c["title"] == "Clear for Takeoff"
+            )
+            cft2["items"] = [
+                it for it in cft2["items"] if it.get("prompt") != "GoPro Recording"
+            ]
+            p2 = _write_temp_checklist(root, "Piper/Archer-II/BypassGoPro.json", d2)
+            self.assertTrue(
+                any(
+                    "gopro recording" in e.lower()
+                    for e in validate_checklist(p2, root, check_house_style=True)
+                )
+            )
+
+            # Negated "DO NOT REMOVE" in Securing PERSONAL ITEMS must fail
+            d3 = _load_n5525v()
+            sec3 = next(
+                c for c in d3["groups"][0]["checklists"] if c["title"] == "Securing"
+            )
+            for it in sec3["items"]:
+                if it.get("prompt") == "SENTRY":
+                    it["expectation"] = "DO NOT REMOVE"
+            p3 = _write_temp_checklist(root, "Piper/Archer-II/NegRemove.json", d3)
+            self.assertTrue(
+                any(
+                    "sentry" in e.lower()
+                    for e in validate_checklist(p3, root, check_house_style=True)
+                )
+            )
+
+    def test_rejects_duplicate_checklist_titles(self) -> None:
+        data = _load_n5525v()
+        valid_bl = copy.deepcopy(
+            next(
+                c
+                for c in data["groups"][0]["checklists"]
+                if c["title"] == "Before Landing"
+            )
+        )
+        # Break the real Before Landing in Normal Procedures, then add a duplicate in Abnormal
+        real_bl = next(
+            c
+            for c in data["groups"][0]["checklists"]
+            if c["title"] == "Before Landing"
+        )
+        real_bl["items"] = [{"prompt": "Broken", "type": "ITEM_PLAINTEXT"}]
+        data["groups"][1]["checklists"].append(valid_bl)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p = _write_temp_checklist(root, "Piper/Archer-II/DupTitle.json", data)
+            errors = validate_checklist(p, root, check_house_style=True)
+            self.assertTrue(
+                any("duplicate" in e.lower() for e in errors), errors
+            )
+
+    def test_rejects_plaintext_gumps_mixture_masked_by_earlier_item(self) -> None:
+        data = _load_n5525v()
+        bl = next(
+            c
+            for c in data["groups"][0]["checklists"]
+            if c["title"] == "Before Landing"
+        )
+        seen_gumps = False
+        for it in bl["items"]:
+            if it.get("type") == "ITEM_TITLE" and "GUMPS" in it.get("prompt", ""):
+                seen_gumps = True
+            elif seen_gumps and it.get("prompt") == "Mixture":
+                it["type"] = "ITEM_PLAINTEXT"
+                it.pop("expectation", None)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p = _write_temp_checklist(root, "Piper/Archer-II/MaskedGumps.json", data)
+            errors = validate_checklist(p, root, check_house_style=True)
+            self.assertTrue(
+                any("mixture" in e.lower() for e in errors), errors
+            )
+
+    def test_enforces_useful_speeds_flight_plan_close_and_track_recording_on(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Foreflight Track Recording: OFF must fail
+            d1 = _load_n5525v()
+            bs1 = next(
+                c
+                for c in d1["groups"][0]["checklists"]
+                if c["title"] == "Before Starting Engine"
+            )
+            for it in bs1["items"]:
+                if it.get("prompt") == "Foreflight Track Recording":
+                    it["expectation"] = "OFF"
+            p1 = _write_temp_checklist(root, "Piper/Archer-II/TrackOff.json", d1)
+            self.assertTrue(
+                any(
+                    "track recording" in e.lower()
+                    for e in validate_checklist(p1, root, check_house_style=True)
+                )
+            )
+
+            # Missing USEFUL SPEEDS TO REMEMBER in Before Takeoff must fail
+            d2 = _load_n5525v()
+            bto2 = next(
+                c
+                for c in d2["groups"][0]["checklists"]
+                if c["title"] == "Before Takeoff"
+            )
+            bto2["items"] = [
+                it
+                for it in bto2["items"]
+                if "useful speeds" not in it.get("prompt", "").lower()
+            ]
+            p2 = _write_temp_checklist(root, "Piper/Archer-II/NoSpeeds.json", d2)
+            self.assertTrue(
+                any(
+                    "useful speeds" in e.lower()
+                    for e in validate_checklist(p2, root, check_house_style=True)
+                )
+            )
+
+            # Missing Flight Plan: CLOSE in Securing must fail
+            d3 = _load_n5525v()
+            sec3 = next(
+                c for c in d3["groups"][0]["checklists"] if c["title"] == "Securing"
+            )
+            sec3["items"] = [
+                it for it in sec3["items"] if it.get("prompt") != "Flight Plan"
+            ]
+            p3 = _write_temp_checklist(root, "Piper/Archer-II/NoFP.json", d3)
+            self.assertTrue(
+                any(
+                    "flight plan" in e.lower()
+                    for e in validate_checklist(p3, root, check_house_style=True)
+                )
+            )
+
+    def test_rejects_stray_non_json_file_in_checklists_tree(self) -> None:
+        data = _load_n5525v()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_temp_checklist(root, "Piper/Archer-II/N5525V.json", data)
+            stray = root / "Piper/Archer-II/N5525V.fmd"
+            stray.write_text("stray binary", encoding="utf-8")
+            self.assertEqual(main(["--checklists-root", str(root)]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
